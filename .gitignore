@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.cache/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# External artifacts: fetch or mount these locally; do not commit them.
+data/*
+!data/README.md
+checkpoints/
+runs/
+results/
+logs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.lmdb
+*.lmdb-lock
+*.pkl
+*.npz
+*.npy

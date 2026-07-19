@@ -1,0 +1,11 @@
+torch>=2.0
+unicore @ git+https://github.com/dptech-corp/Uni-Core.git
+transformers>=4.30
+rdkit==2022.9.5
+lmdb>=1.4
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+scikit-learn>=1.3
+tqdm>=4.65
+tensorboard>=2.13
