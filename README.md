@@ -8,7 +8,7 @@ PLAID is a protein-ligand retrieval model trained by distilling a cross-encoder 
 - **Student:** independent protein and ligand encoders scored by a dot product.
 - **Objective:** $\alpha L_{\mathrm{InfoNCE}} + (1 - \alpha)L_{\mathrm{KL}}$, with bidirectional temperature-scaled KL distillation.
 
-This repository is the standalone, source-only extraction of the PLAID workflow from `project-root/benchmarks/experiments/EXP_NO9_TEACHER_STUDENT`. It intentionally excludes benchmark-specific analysis, large datasets, checkpoints, cached embeddings, TensorBoard logs, and generated figures.
+This repository is the standalone, source-only extraction of the PLAID workflow from `project-root/benchmarks/experiments/EXP_NO9_TEACHER_STUDENT`. It intentionally excludes benchmark-specific analysis, large datasets, cached embeddings, TensorBoard logs, and generated figures, aside from the two trained checkpoints described below.
 
 ## Repository layout
 
@@ -22,13 +22,29 @@ docs/PROVENANCE.md  Extraction scope and upstream attribution
 
 ## Installation
 
-Use Python 3.10 or newer with CUDA-compatible PyTorch. Create an environment, install the dependencies, and make the UniMol module available to UniCore:
+Use Python 3.10 or newer with CUDA-compatible PyTorch. PLAID is intended to run in its own virtual environment; do not rely on a broader project environment whose packages may mask missing dependencies. Create and activate an environment from this repository:
 
 ```bash
-python -m pip install -r requirements.txt
+cd PLAID
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 ```
 
-`transformers` downloads ProtBERT weights on first use. Configure `HF_HOME` when its cache should live outside the default user cache.
+Install the CUDA-compatible PyTorch build for the target machine from [pytorch.org](https://pytorch.org/get-started/locally/), then install PLAID's remaining dependencies:
+
+```bash
+python -m pip install -r requirements.txt ipykernel
+```
+
+Verify that the active environment can run PLAID before starting a training job:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+unicore-train --help
+```
+
+`ipykernel` is needed only for the included notebook. `transformers` downloads ProtBERT weights on first use. Configure `HF_HOME` when its cache should live outside the default user cache, for example `export HF_HOME="$PWD/.cache/huggingface"`. Select this `.venv` as the notebook kernel before running [notebooks/PLAID_training_and_evaluation.ipynb](notebooks/PLAID_training_and_evaluation.ipynb).
 
 ## Training
 
@@ -63,14 +79,33 @@ Use `--gpus`, `--batch-size`, `--update-freq`, and `--max-epoch` to match availa
 Run LIT-PCBA inference for a trained bi-encoder student:
 
 ```bash
+ln -s /path/to/lit_pcba data/lit_pcba   # unimol/tasks/drugclip.py reads PCBA targets relative to cwd
 python scripts/evaluate.py \
-  --data-dir /path/to/lit_pcba \
+  --data-dir /path/to/pdbbind_only \
   --sequence-map /path/to/pdbbind_pdbid_to_seq.pkl \
   --checkpoint runs/student-alpha05/checkpoint_best.pt \
   --results-dir results/litpcba
 ```
 
+`--data-dir` only supplies `dict_mol.txt`/`dict_pkt.txt` for model setup; point it at `pdbbind_only`, not `lit_pcba`. The PCBA target LMDBs themselves are read from `./data/lit_pcba/<target>/` relative to the repository root, hence the symlink.
+
 The training and evaluation scripts print their exact `unicore-train` or `unimol/test.py` command before executing it.
+
+## Pretrained checkpoints
+
+This repository ships the two checkpoints used to produce the LIT-PCBA results below, tracked with [Git LFS](https://git-lfs.com) (`git lfs install` before cloning, or `git lfs pull` after). GitHub LFS caps individual files at 2 GiB, so each checkpoint is split into parts and must be reassembled after checkout:
+
+| Checkpoint | Size | Description |
+| --- | --- | --- |
+| `runs/teacher/checkpoint_best.pt.part*` | ~2.2 GB | `plaid_teacher` cross-encoder, 50 epochs on PDBBind |
+| `runs/student-alpha05/checkpoint_best.pt.part*` | ~4.0 GB | `plaid` distilled student ($\alpha=0.5$, $T=4$), 50 epochs, `valid_bedroc 0.493` |
+
+```bash
+cat runs/teacher/checkpoint_best.pt.part* > runs/teacher/checkpoint_best.pt
+cat runs/student-alpha05/checkpoint_best.pt.part* > runs/student-alpha05/checkpoint_best.pt
+```
+
+Zero-shot LIT-PCBA evaluation of the student checkpoint across all 15 targets: mean AUC **0.575**, mean BEDROC **0.045**, mean EF at 0.5%/1%/2%/5% cutoffs of **4.58 / 3.25 / 3.13 / 1.98**. Best-performing targets were PPARG, ESR1_ago, and OPRK1; weakest were GBA and IDH1 (near random), consistent with LIT-PCBA's known difficulty for structure-based virtual screening.
 
 ## Provenance and license
 

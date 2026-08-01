@@ -1,0 +1,2 @@
+runs/teacher/checkpoint_best.pt.part* filter=lfs diff=lfs merge=lfs -text
+runs/student-alpha05/checkpoint_best.pt.part* filter=lfs diff=lfs merge=lfs -text

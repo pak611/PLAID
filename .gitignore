@@ -4,12 +4,12 @@ __pycache__/
 .cache/
 .pytest_cache/
 .ipynb_checkpoints/
+.venv/
 
 # External artifacts: fetch or mount these locally; do not commit them.
 data/*
 !data/README.md
 checkpoints/
-runs/
 results/
 logs/
 wandb/
@@ -21,3 +21,14 @@ wandb/
 *.pkl
 *.npz
 *.npy
+
+# runs/ is ignored except for the teacher/student checkpoints used for the LIT-PCBA eval.
+# GitHub LFS caps individual files at 2GiB, so each checkpoint is split into <2GiB parts
+# (tracked via Git LFS); reassemble with `cat checkpoint_best.pt.part* > checkpoint_best.pt`.
+runs/*
+!runs/teacher/
+runs/teacher/*
+!runs/teacher/checkpoint_best.pt.part*
+!runs/student-alpha05/
+runs/student-alpha05/*
+!runs/student-alpha05/checkpoint_best.pt.part*

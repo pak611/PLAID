@@ -51,7 +51,7 @@ class ProtBertEncoder(nn.Module):
         super().__init__()
         from transformers import AutoTokenizer, AutoModel
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_name, do_lower_case=False
+            model_name, do_lower_case=False, use_fast=False
         )
         self.bert = AutoModel.from_pretrained(model_name)
         self.hidden_size: int = self.bert.config.hidden_size
