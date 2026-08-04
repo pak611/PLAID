@@ -23,6 +23,7 @@ Two model architectures:
                                             soft scores from a frozen PLAIDTeacher.
 """
 
+import contextlib
 import logging
 
 import numpy as np
@@ -52,64 +53,71 @@ class CrossAttentionInteractionHead(nn.Module):
       2. Learned CLS queries soft-pool over both enriched representations
       3. Concatenate both CLS vectors → score head
 
+    Pocket and mol tokens may have different widths (each compressed from
+    its own encoder by a similar ratio; see PLAIDTeacher.__init__) — the
+    cross-attention modules use `kdim`/`vdim` to bridge the two modalities
+    while each branch's own CLS query/pooling stays in its native width.
+
     When scoring all B_pkt × B_mol pairs in a batch the sequences are
     expanded to [B_pkt * B_mol, T/S, D] before the attention calls so that
     a single batched forward pass covers the full pairwise matrix.
     """
 
-    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.1):
+    def __init__(self, pocket_dim: int, mol_dim: int, n_heads: int = 8, dropout: float = 0.1):
         super().__init__()
-        # Step 1a: pocket → mol cross-attention
+        # Step 1a: pocket → mol cross-attention (query=pocket_dim, key/value=mol_dim)
         self.pkt_to_mol = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
+            pocket_dim, n_heads, dropout=dropout, batch_first=True,
+            kdim=mol_dim, vdim=mol_dim,
         )
-        self.norm_pkt = nn.LayerNorm(d_model)
-        
-        # Step 1b: mol → pocket cross-attention (BIDIRECTIONAL)
+        self.norm_pkt = nn.LayerNorm(pocket_dim)
+
+        # Step 1b: mol → pocket cross-attention (query=mol_dim, key/value=pocket_dim) (BIDIRECTIONAL)
         self.mol_to_pkt = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
+            mol_dim, n_heads, dropout=dropout, batch_first=True,
+            kdim=pocket_dim, vdim=pocket_dim,
         )
-        self.norm_mol = nn.LayerNorm(d_model)
-        
-        # Step 2: learned CLS queries for both modalities
-        self.cls_query_pkt = nn.Parameter(torch.zeros(1, 1, d_model))
-        self.cls_query_mol = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.norm_mol = nn.LayerNorm(mol_dim)
+
+        # Step 2: learned CLS queries for both modalities (native width each)
+        self.cls_query_pkt = nn.Parameter(torch.zeros(1, 1, pocket_dim))
+        self.cls_query_mol = nn.Parameter(torch.zeros(1, 1, mol_dim))
         nn.init.trunc_normal_(self.cls_query_pkt, std=0.02)
         nn.init.trunc_normal_(self.cls_query_mol, std=0.02)
-        
+
         self.cls_attn_pkt = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
+            pocket_dim, n_heads, dropout=dropout, batch_first=True
         )
         self.cls_attn_mol = nn.MultiheadAttention(
-            d_model, n_heads, dropout=dropout, batch_first=True
+            mol_dim, n_heads, dropout=dropout, batch_first=True
         )
-        self.norm_cls_pkt = nn.LayerNorm(d_model)
-        self.norm_cls_mol = nn.LayerNorm(d_model)
-        
-        # Step 3: score head (2*d_model input due to concatenation)
-        self.score_head = nn.Linear(d_model * 2, 1)
+        self.norm_cls_pkt = nn.LayerNorm(pocket_dim)
+        self.norm_cls_mol = nn.LayerNorm(mol_dim)
+
+        # Step 3: score head (pocket_dim + mol_dim input due to concatenation)
+        self.score_head = nn.Linear(pocket_dim + mol_dim, 1)
 
     def forward(
         self,
-        pocket_tokens: torch.Tensor,       # [B_pkt, T, D]
+        pocket_tokens: torch.Tensor,       # [B_pkt, T, D_pkt]
         pocket_padding_mask: torch.Tensor,  # [B_pkt, T]  True = pad
-        mol_tokens: torch.Tensor,           # [B_mol, S, D]
+        mol_tokens: torch.Tensor,           # [B_mol, S, D_mol]
         mol_padding_mask: torch.Tensor,     # [B_mol, S]
     ) -> torch.Tensor:
         """Returns pairwise interaction score matrix [B_pkt, B_mol]."""
-        B_p, T, D = pocket_tokens.shape
-        B_m, S, _ = mol_tokens.shape
+        B_p, T, D_p = pocket_tokens.shape
+        B_m, S, D_m = mol_tokens.shape
         N = B_p * B_m
 
         # ── Expand to all (pocket_i, mol_j) pairs → [N, T/S, D] ──────────
         pkt_exp = (
-            pocket_tokens.unsqueeze(1).expand(B_p, B_m, T, D).reshape(N, T, D)
+            pocket_tokens.unsqueeze(1).expand(B_p, B_m, T, D_p).reshape(N, T, D_p)
         )
         pkt_mask_exp = (
             pocket_padding_mask.unsqueeze(1).expand(B_p, B_m, T).reshape(N, T)
         )
         mol_exp = (
-            mol_tokens.unsqueeze(0).expand(B_p, B_m, S, D).reshape(N, S, D)
+            mol_tokens.unsqueeze(0).expand(B_p, B_m, S, D_m).reshape(N, S, D_m)
         )
         mol_mask_exp = (
             mol_padding_mask.unsqueeze(0).expand(B_p, B_m, S).reshape(N, S)
@@ -119,39 +127,39 @@ class CrossAttentionInteractionHead(nn.Module):
         attended_pkt, _ = self.pkt_to_mol(
             pkt_exp, mol_exp, mol_exp,
             key_padding_mask=mol_mask_exp,
-        )  # [N, T, D]
+        )  # [N, T, D_pkt]
         attended_pkt = self.norm_pkt(attended_pkt.to(self.norm_pkt.weight.dtype))
 
         # ── Step 1b: mol → pocket cross-attention enrichment (BIDIRECTIONAL) ──
         attended_mol, _ = self.mol_to_pkt(
             mol_exp, pkt_exp, pkt_exp,
             key_padding_mask=pkt_mask_exp,
-        )  # [N, S, D]
+        )  # [N, S, D_mol]
         attended_mol = self.norm_mol(attended_mol.to(self.norm_mol.weight.dtype))
 
         # ── Step 2a: pocket CLS pooling ───────────────────────────────────
-        cls_q_pkt = self.cls_query_pkt.expand(N, 1, D).to(attended_pkt.dtype)
+        cls_q_pkt = self.cls_query_pkt.expand(N, 1, D_p).to(attended_pkt.dtype)
         cls_out_pkt, _ = self.cls_attn_pkt(
             cls_q_pkt, attended_pkt, attended_pkt,
             key_padding_mask=pkt_mask_exp,
-        )  # [N, 1, D]
+        )  # [N, 1, D_pkt]
         cls_out_pkt = self.norm_cls_pkt(cls_out_pkt.to(self.norm_cls_pkt.weight.dtype))
 
         # ── Step 2b: mol CLS pooling ──────────────────────────────────────
-        cls_q_mol = self.cls_query_mol.expand(N, 1, D).to(attended_mol.dtype)
+        cls_q_mol = self.cls_query_mol.expand(N, 1, D_m).to(attended_mol.dtype)
         cls_out_mol, _ = self.cls_attn_mol(
             cls_q_mol, attended_mol, attended_mol,
             key_padding_mask=mol_mask_exp,
-        )  # [N, 1, D]
+        )  # [N, 1, D_mol]
         cls_out_mol = self.norm_cls_mol(cls_out_mol.to(self.norm_cls_mol.weight.dtype))
 
         # ── Step 3: concatenate and score ─────────────────────────────────
         # Concatenate pocket and mol CLS representations
         cls_combined = torch.cat([
-            cls_out_pkt.squeeze(1),  # [N, D]
-            cls_out_mol.squeeze(1),  # [N, D]
-        ], dim=-1)  # [N, 2*D]
-        
+            cls_out_pkt.squeeze(1),  # [N, D_pkt]
+            cls_out_mol.squeeze(1),  # [N, D_mol]
+        ], dim=-1)  # [N, D_pkt + D_mol]
+
         score = self.score_head(cls_combined)  # [N, 1]
         return score.squeeze(-1).view(B_p, B_m)      # [B_pkt, B_mol]
 
@@ -230,9 +238,20 @@ class PLAIDTeacher(BindingAffinityModel):
     Keeps the same UniMol mol encoder and ProtBERT pocket encoder as
     BindingAffinityModel, but replaces the CLS dot-product scoring with
     a fully bidirectional CrossAttentionInteractionHead that operates on all 
-    token sequences:
-      - Mol tokens: UniMol hidden states  [B, T_mol, 512]
-      - Pocket tokens: ProtBERT all hidden states projected to 512  [B, T_pkt, 512]
+    token sequences, both compressed into a shared 256-d interaction space:
+      - Mol tokens: UniMol hidden states (encoder frozen), compressed 512→256
+        [B, T_mol, 256] — 2x compression ratio
+      - Pocket tokens: ProtBERT all hidden states (encoder frozen), compressed
+        1024→256  [B, T_pkt, 256] — 4x compression ratio
+
+    By default both encoders (UniMol, ProtBERT) are frozen; only the
+    compression projections and interaction head are trained. PDBBind is
+    small (~16.7k pairs) so keeping the pretrained encoders frozen limits
+    trainable capacity and reduces overfitting risk. Sharing a single
+    compressed dimension (rather than matching ratios via kdim/vdim) keeps
+    the interaction head simple and shrinks it further. Pass
+    `--unfreeze-teacher-unimol` to fine-tune the UniMol encoder instead
+    (ProtBERT remains frozen either way).
 
     The full [B, B] pairwise score matrix is computed via bidirectional token-level
     cross-attention:
@@ -244,17 +263,42 @@ class PLAIDTeacher(BindingAffinityModel):
     Compatible with `--loss in_batch_softmax`.
     """
 
+    @staticmethod
+    def add_args(parser):
+        BindingAffinityModel.add_args(parser)
+        parser.add_argument(
+            "--unfreeze-teacher-unimol",
+            action="store_true",
+            default=False,
+            help="Fine-tune the UniMol mol encoder in PLAIDTeacher instead of "
+                 "freezing it (default: frozen).",
+        )
+
     def __init__(self, args, mol_dictionary, pocket_dictionary):
         super().__init__(args, mol_dictionary, pocket_dictionary)
-        d_model = args.mol.encoder_embed_dim  # 512
-
-        # Project ProtBERT hidden states (1024-d) to UniMol dimension (512-d)
+        mol_native_dim = args.mol.encoder_embed_dim  # 512
         pocket_lang_dim = self.pocket_lang.hidden_size  # 1024
-        self.pocket_token_proj = nn.Linear(pocket_lang_dim, d_model)
 
-        self.interaction_head = CrossAttentionInteractionHeadV1(
-            d_model, n_heads=8, dropout=0.1
+        # Compress both branches into one shared interaction space (256-d):
+        # ProtBERT 1024→256 (4x), UniMol 512→256 (2x). A shared dim keeps
+        # the interaction head simple (no kdim/vdim bridging needed).
+        compressed_dim = mol_native_dim // 2
+        pocket_dim = compressed_dim
+        mol_dim = compressed_dim
+        self.pocket_token_proj = nn.Linear(pocket_lang_dim, pocket_dim)
+        self.mol_token_proj = nn.Linear(mol_native_dim, mol_dim)
+
+        self.interaction_head = CrossAttentionInteractionHead(
+            pocket_dim=pocket_dim, mol_dim=mol_dim, n_heads=8, dropout=0.1
         )
+
+        # Freeze the pretrained UniMol structural encoder by default (ProtBERT
+        # is always frozen via self.pocket_lang). --unfreeze-teacher-unimol
+        # opts into fine-tuning it instead.
+        self.freeze_mol_encoder = not getattr(args, "unfreeze_teacher_unimol", False)
+        if self.freeze_mol_encoder:
+            for p in self.mol_model.parameters():
+                p.requires_grad_(False)
 
     @classmethod
     def build_model(cls, args, task):
@@ -265,32 +309,37 @@ class PLAIDTeacher(BindingAffinityModel):
     # ------------------------------------------------------------------
 
     def _encode_mol_tokens(self, mol_src_tokens, mol_src_distance, mol_src_edge_type):
-        """UniMol mol encoder → all tokens + padding mask.
+        """Frozen UniMol mol encoder → all tokens, compressed 512→256 + padding mask.
 
         Returns:
-            tokens:       [B, T_mol, 512]
+            tokens:       [B, T_mol, 256]
             padding_mask: [B, T_mol]  True = padding
         """
         padding_mask = mol_src_tokens.eq(self.mol_model.padding_idx)
-        x = self.mol_model.embed_tokens(mol_src_tokens)
-        n_node = mol_src_distance.size(-1)
-        gbf_feature = self.mol_model.gbf(mol_src_distance, mol_src_edge_type)
-        gbf_result = self.mol_model.gbf_proj(gbf_feature)
-        attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
-        encoder_out = self.mol_model.encoder(
-            x, padding_mask=padding_mask, attn_mask=attn_bias
-        )
-        return encoder_out[0], padding_mask  # [B, T, 512], [B, T]
+        grad_ctx = torch.no_grad() if self.freeze_mol_encoder else contextlib.nullcontext()
+        with grad_ctx:
+            x = self.mol_model.embed_tokens(mol_src_tokens)
+            n_node = mol_src_distance.size(-1)
+            gbf_feature = self.mol_model.gbf(mol_src_distance, mol_src_edge_type)
+            gbf_result = self.mol_model.gbf_proj(gbf_feature)
+            attn_bias = gbf_result.permute(0, 3, 1, 2).contiguous().view(-1, n_node, n_node)
+            encoder_out = self.mol_model.encoder(
+                x, padding_mask=padding_mask, attn_mask=attn_bias
+            )
+            mol_tokens = encoder_out[0]  # [B, T, 512]
+        target_dtype = next(self.mol_token_proj.parameters()).dtype
+        mol_tokens = self.mol_token_proj(mol_tokens.to(dtype=target_dtype))
+        return mol_tokens, padding_mask  # [B, T, 256], [B, T]
 
     def _encode_pocket_tokens(self, pocket_seq_list, device):
-        """ProtBERT pocket encoder → all tokens projected to 512-d + padding mask.
+        """ProtBERT pocket encoder → all tokens compressed 1024→256 + padding mask.
 
         Args:
             pocket_seq_list: list[str] — space-separated AA sequences (ProtBERT format)
             device:          torch.device
 
         Returns:
-            tokens:       [B, T_pkt, 512]   (float dtype, dtype-cast to model dtype)
+            tokens:       [B, T_pkt, 256]   (float dtype, dtype-cast to model dtype)
             padding_mask: [B, T_pkt]         True = padding
         """
         lang_feats, lang_mask = self.pocket_lang(
@@ -300,11 +349,11 @@ class PLAIDTeacher(BindingAffinityModel):
         # Convert HuggingFace attention_mask (1=real) → padding_mask (True=pad)
         padding_mask = (lang_mask == 0)  # [B, T] bool
 
-        # Project 1024 → 512, cast to model dtype (bf16/fp16 safe)
+        # Project 1024 → 256, cast to model dtype (bf16/fp16 safe)
         target_dtype = next(self.pocket_token_proj.parameters()).dtype
         pocket_tokens = self.pocket_token_proj(
             lang_feats.to(dtype=target_dtype)
-        )  # [B, T, 512]
+        )  # [B, T, 256]
 
         return pocket_tokens, padding_mask
 
@@ -339,7 +388,7 @@ class PLAIDTeacher(BindingAffinityModel):
             mol_src_tokens, mol_src_distance, mol_src_edge_type
         )
 
-        # Encode pockets via ProtBERT → all tokens projected to 512-d
+        # Encode pockets via ProtBERT → all tokens compressed to 256-d
         pocket_tokens, pocket_padding_mask = self._encode_pocket_tokens(
             pocket_seq_list, device
         )
@@ -542,13 +591,17 @@ class PLAIDStudent(BindingAffinityModel):
             logger.info(f"[PLAIDStudent] Loading teacher from {teacher_ckpt}")
             print(f"[PLAIDStudent] Loading teacher from {teacher_ckpt}")
             state = checkpoint_utils.load_checkpoint_to_cpu(teacher_ckpt)
-            # Auto-detect teacher architecture from checkpoint:
-            # Old unidirectional checkpoints have score_head.weight shape [1, 512] (d_model)
-            # New bidirectional checkpoints have score_head.weight shape [1, 1024] (2*d_model)
-            score_head_w = state["model"].get("interaction_head.score_head.weight")
-            if score_head_w is not None and score_head_w.shape[1] == 512:
+            # Auto-detect teacher architecture from checkpoint: bidirectional
+            # checkpoints have an "interaction_head.mol_to_pkt.*" key (mol→pocket
+            # cross-attention), which V1 (unidirectional, pocket→mol only) never
+            # has. Do NOT key off score_head width -- with differing pocket_dim/
+            # mol_dim compression choices the concatenated score_head width can
+            # coincidentally match V1's d_model, making shape-based detection
+            # ambiguous.
+            has_bidirectional_key = "interaction_head.mol_to_pkt.in_proj_weight" in state["model"]
+            if not has_bidirectional_key:
                 logger.info("[PLAIDStudent] Detected V1 teacher checkpoint "
-                            "(unidirectional, score_head=[1,512])")
+                            "(unidirectional, no mol_to_pkt key)")
                 print("[PLAIDStudent] Using PLAIDTeacherV1 (unidirectional arch)")
                 teacher = PLAIDTeacherV1(args, task.dictionary, task.pocket_dictionary)
             else:

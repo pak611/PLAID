@@ -237,6 +237,41 @@ class DrugCLIP(UnicoreTask):
             default=4.0,
             help="Temperature for soft targets in contrastive distillation.",
         )
+        # PLAID teacher-guided hard-negative mining (contrastive_distill_hnm loss)
+        parser.add_argument(
+            "--hnm-enable",
+            action="store_true",
+            help="Enable teacher-guided cross-batch hard-negative mining "
+                 "(requires --loss contrastive_distill_hnm).",
+        )
+        parser.add_argument(
+            "--hnm-queue-size",
+            type=int,
+            default=4096,
+            help="Capacity (in ligands) of the rolling cross-batch memory bank.",
+        )
+        parser.add_argument(
+            "--hnm-topk",
+            type=int,
+            default=8,
+            help="Number of candidates the student retrieves per query pocket "
+                 "from the memory bank.",
+        )
+        parser.add_argument(
+            "--hnm-ambiguous-frac",
+            type=float,
+            default=0.25,
+            help="Fraction of the top-K retrieved candidates (ranked by teacher "
+                 "score) treated as ambiguous/teacher-supported rather than as "
+                 "corrective hard negatives.",
+        )
+        parser.add_argument(
+            "--hnm-warmup-updates",
+            type=int,
+            default=200,
+            help="Number of optimizer steps to fill the memory bank before "
+                 "hard-negative mining kicks in.",
+        )
 
     def __init__(self, args, dictionary, pocket_dictionary):
         super().__init__(args)

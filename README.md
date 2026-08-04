@@ -74,6 +74,29 @@ python scripts/train.py student \
 
 Use `--gpus`, `--batch-size`, `--update-freq`, and `--max-epoch` to match available hardware. The defaults reproduce the two-GPU PDBBind setup used in EXP_NO9.
 
+### Teacher-guided hard-negative mining (optional)
+
+Plain distillation (above) only ever contrasts a query pocket against the ligands in its own minibatch, which are usually easy negatives and give the student little signal about its specific ranking mistakes. Pass `--hard-negative-mining` to instead train with `--loss contrastive_distill_hnm`, which maintains a rolling cross-batch memory bank of recently seen ligands and, for every query pocket:
+
+1. retrieves the student's current top-K highest-scoring ligands from that memory bank (not just the current batch);
+2. rescores those candidates with the frozen teacher;
+3. splits them by teacher score — low-scoring candidates become extra **corrective hard negatives** appended to the InfoNCE denominator, while high-scoring candidates are treated as **ambiguous, teacher-supported** pairs that only contribute through an auxiliary KL term (never punished as negatives).
+
+```bash
+python scripts/train.py student \
+  --data-dir /path/to/pdbbind_only \
+  --sequence-map /path/to/pdbbind_pdbid_to_seq.pkl \
+  --base-checkpoint /path/to/checkpoint_best.pt \
+  --teacher-checkpoint runs/teacher/checkpoint_best.pt \
+  --output-dir runs/student-hnm \
+  --alpha 0.5 --temperature 4.0 \
+  --hard-negative-mining --hnm-queue-size 4096 --hnm-topk 8 --hnm-ambiguous-frac 0.25
+```
+
+`--hnm-warmup-updates` (default 200) delays mining until the memory bank has filled up. See [unimol/losses/distillation_hnm.py](unimol/losses/distillation_hnm.py) for the full design notes.
+
+**Memory note:** each HNM step re-encodes up to `hnm_topk * batch_size` extra candidates through both the student's and the teacher's mol encoders, on top of the regular batch. This adds a variable, batch-dependent amount of GPU memory that can approach the device limit on large models/pockets. The loss catches out-of-memory errors from this candidate re-encoding locally and just skips the HNM terms for that step (rather than letting the exception propagate to `unicore`'s generic per-rank OOM recovery, which can desynchronize DDP ranks and hang on the next collective). It's still recommended to set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to reduce allocator fragmentation, and to lower `--hnm-topk`/`--hnm-queue-size` if OOMs are frequent.
+
 ## Evaluation
 
 Run LIT-PCBA inference for a trained bi-encoder student:

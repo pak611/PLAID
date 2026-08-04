@@ -20,6 +20,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher-checkpoint", type=Path)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--temperature", type=float, default=4.0)
+    parser.add_argument(
+        "--unfreeze-teacher-unimol",
+        action="store_true",
+        help="Teacher stage only: fine-tune the UniMol mol encoder instead of "
+             "freezing it (default: frozen).",
+    )
+    parser.add_argument(
+        "--hard-negative-mining",
+        action="store_true",
+        help="Use teacher-guided cross-batch hard-negative mining "
+             "(--loss contrastive_distill_hnm) instead of plain in-batch "
+             "distillation for the student stage.",
+    )
+    parser.add_argument("--hnm-queue-size", type=int, default=4096)
+    parser.add_argument("--hnm-topk", type=int, default=8)
+    parser.add_argument("--hnm-ambiguous-frac", type=float, default=0.25)
+    parser.add_argument("--hnm-warmup-updates", type=int, default=200)
     parser.add_argument("--gpus", default="0,1", help="Comma-separated CUDA device IDs.")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--update-freq", type=int, default=None)
@@ -61,7 +78,10 @@ def main() -> None:
     batch_size = args.batch_size or (8 if is_teacher else 16)
     update_freq = args.update_freq or (12 if is_teacher else 6)
     architecture = "plaid_teacher" if is_teacher else "plaid"
-    loss = "in_batch_softmax" if is_teacher else "contrastive_distill"
+    if is_teacher:
+        loss = "in_batch_softmax"
+    else:
+        loss = "contrastive_distill_hnm" if args.hard_negative_mining else "contrastive_distill"
     temporary_output = args.output_dir.with_name(f"{args.output_dir.name}.tmp")
     tensorboard_output = args.output_dir.with_name(f"{args.output_dir.name}.tensorboard")
     for output_path in (args.output_dir, temporary_output, tensorboard_output):
@@ -111,12 +131,22 @@ def main() -> None:
         "--finetune-mol-model", str(args.base_checkpoint),
         "--finetune-pocket-model", str(args.base_checkpoint),
     ]
+    if is_teacher and args.unfreeze_teacher_unimol:
+        command.append("--unfreeze-teacher-unimol")
     if not is_teacher:
         command.extend([
             "--teacher-checkpoint", str(args.teacher_checkpoint),
             "--distill-alpha", str(args.alpha),
             "--distill-temperature", str(args.temperature),
         ])
+        if args.hard_negative_mining:
+            command.extend([
+                "--hnm-enable",
+                "--hnm-queue-size", str(args.hnm_queue_size),
+                "--hnm-topk", str(args.hnm_topk),
+                "--hnm-ambiguous-frac", str(args.hnm_ambiguous_frac),
+                "--hnm-warmup-updates", str(args.hnm_warmup_updates),
+            ])
 
     environment = {
         **os.environ,
